@@ -1,6 +1,7 @@
-﻿export interface OtherDriveInfo {
+export interface OtherDriveInfo {
   name: string;
   storage_type: string;
+  drive_label?: string;
   size_formatted: string;
   library_root: string;
 }
@@ -11,6 +12,7 @@ export interface OrphanFolder {
   library_root: string;
   common_dir: string;
   storage_type: string;
+  drive_label?: string;
   size_bytes: number;
   size_formatted: string;
   file_count: number;
@@ -19,6 +21,7 @@ export interface OrphanFolder {
   sample_files: string[];
   installed_on_other_drive?: boolean;
   other_drive_info?: OtherDriveInfo | null;
+  stale_manifest_paths?: string[];
 }
 
 export interface InstalledGame {
@@ -26,6 +29,8 @@ export interface InstalledGame {
   name: string;
   installdir: string;
   storage_type: string;
+  drive_label?: string;
+  library_root?: string;
   size_formatted: string;
 }
 
@@ -33,6 +38,7 @@ export interface LibraryInfo {
   library_root: string;
   common_dir: string;
   storage_type: string;
+  drive_label?: string;
   exists: boolean;
 }
 

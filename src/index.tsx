@@ -1,4 +1,4 @@
-﻿import {
+import {
   ButtonItem,
   DialogButton,
   PanelSection,
@@ -190,7 +190,10 @@ const OrphanCard: FC<{
               fontSize: "9px",
             }}
           >
-            <FaSdCard size={9} /> MicroSD
+            <FaSdCard size={9} />{" "}
+            {orphan.drive_label && orphan.drive_label !== orphan.storage_type
+              ? `MicroSD (${orphan.drive_label})`
+              : "MicroSD"}
           </span>
         ) : (
           <span
@@ -234,7 +237,11 @@ const OrphanCard: FC<{
         >
           <FaInfoCircle size={9} style={{ flexShrink: 0, color: "#34d399" }} />
           <span>
-            Active game is installed on <strong>{orphan.other_drive_info.storage_type}</strong> ({orphan.other_drive_info.size_formatted}). These are leftover files on this drive.
+            Active game is installed on{" "}
+            <strong>
+              {orphan.other_drive_info.drive_label || orphan.other_drive_info.storage_type}
+            </strong>{" "}
+            ({orphan.other_drive_info.size_formatted}). These are leftover files on this drive.
           </span>
         </div>
       )}
@@ -433,7 +440,9 @@ function Content() {
             </p>
             {orphan.installed_on_other_drive && orphan.other_drive_info && (
               <p style={{ color: "#34d399", fontSize: "11px", margin: "4px 0" }}>
-                ℹ️ Active game is installed on {orphan.other_drive_info.storage_type} ({orphan.other_drive_info.size_formatted}) and will NOT be affected.
+                ℹ️ Active game is installed on{" "}
+                {orphan.other_drive_info.drive_label || orphan.other_drive_info.storage_type} (
+                {orphan.other_drive_info.size_formatted}) and will NOT be affected.
               </p>
             )}
             <p style={{ color: "#f87171", fontSize: "10px", margin: "4px 0" }}>
@@ -1152,7 +1161,7 @@ function Content() {
                   <div style={{ maxHeight: "150px", overflowY: "auto" }}>
                     {scanResult.installed_games.map((game) => (
                       <div
-                        key={game.appid}
+                        key={`${game.appid}-${game.library_root || game.storage_type}`}
                         style={{
                           padding: "3px 0",
                           borderBottom: "1px solid rgba(255, 255, 255, 0.05)",

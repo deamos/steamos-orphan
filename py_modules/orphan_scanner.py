@@ -1,9 +1,9 @@
-﻿import os
+import os
 import re
 import glob
 import shutil
 import time
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 
 IGNORED_FOLDER_PATTERNS = {
     "steam controller configs",
@@ -45,33 +45,152 @@ def parse_acf(filepath: str) -> Dict[str, str]:
         print(f"Error reading ACF file {filepath}: {e}")
     return data
 
-def parse_library_folders_vdf(vdf_path: str) -> List[str]:
+def _tokenize_vdf(content: str) -> List[str]:
     """
-    Parse libraryfolders.vdf to extract library directory paths.
+    Tokenize Valve KeyValues (VDF) text into quoted strings, '{', and '}'.
+    Ignores // line comments outside quotes.
     """
-    paths = []
+    tokens: List[str] = []
+    i = 0
+    n = len(content)
+    while i < n:
+        ch = content[i]
+        if ch in ' \t\r\n':
+            i += 1
+        elif ch == '/' and i + 1 < n and content[i + 1] == '/':
+            newline = content.find('\n', i)
+            if newline == -1:
+                break
+            i = newline + 1
+        elif ch in '{}':
+            tokens.append(ch)
+            i += 1
+        elif ch == '"':
+            i += 1
+            buf: List[str] = []
+            while i < n:
+                c = content[i]
+                if c == '\\' and i + 1 < n:
+                    nxt = content[i + 1]
+                    if nxt in ('"', '\\'):
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tokens.append(''.join(buf))
+        else:
+            start = i
+            while i < n and content[i] not in ' \t\r\n{}"':
+                i += 1
+            tokens.append(content[start:i])
+    return tokens
+
+
+def _parse_vdf_dict(tokens: List[str], pos: int = 0) -> Tuple[Dict[str, Any], int]:
+    """
+    Recursively parse a tokenized VDF block into a nested dict (lowercased keys).
+    """
+    result: Dict[str, Any] = {}
+    n = len(tokens)
+    while pos < n:
+        tok = tokens[pos]
+        if tok == '}':
+            return result, pos + 1
+        if tok == '{':
+            pos += 1
+            continue
+        key = tok
+        pos += 1
+        if pos >= n:
+            break
+        if tokens[pos] == '{':
+            val, pos = _parse_vdf_dict(tokens, pos + 1)
+            result[key.lower()] = val
+        elif tokens[pos] == '}':
+            return result, pos + 1
+        else:
+            result[key.lower()] = tokens[pos]
+            pos += 1
+    return result, pos
+
+
+def parse_library_folders_vdf_full(vdf_path: str) -> Dict[str, Any]:
+    """
+    Parse libraryfolders.vdf to extract library paths, drive labels, and per-library
+    installed app ID mappings ("apps" blocks).
+    """
+    result: Dict[str, Any] = {
+        'paths': [],
+        'labels': {},
+        'apps_by_library': {},
+        'library_by_app': {},
+    }
     if not os.path.exists(vdf_path):
-        return paths
+        return result
     try:
         with open(vdf_path, 'r', encoding='utf-8', errors='ignore') as f:
             content = f.read()
 
-        # Match "path" "/path/to/library"
-        path_matches = re.findall(r'"path"\s+"([^"\n\r]+)"', content, re.IGNORECASE)
-        for p in path_matches:
-            p = p.strip()
-            if p and p not in paths:
-                paths.append(p)
+        tokens = _tokenize_vdf(content)
+        parsed, _ = _parse_vdf_dict(tokens, 0)
+        root_block = parsed.get('libraryfolders')
+        if not isinstance(root_block, dict):
+            # Fallback to regex extraction if VDF structure is unexpected
+            for p in re.findall(r'"path"\s+"([^"\n\r]+)"', content, re.IGNORECASE):
+                p = p.strip()
+                if p and p not in result['paths']:
+                    result['paths'].append(p)
+            return result
 
-        # Match older format: "1" "/path/to/library"
-        old_matches = re.findall(r'"\d+"\s+"(/[^"\n\r]+)"', content)
-        for p in old_matches:
-            p = p.strip()
-            if p and p not in paths:
-                paths.append(p)
+        for key, entry in root_block.items():
+            lib_path = ''
+            label = ''
+            app_ids: Set[str] = set()
+
+            if isinstance(entry, dict):
+                lib_path = str(entry.get('path', '')).strip()
+                label = str(entry.get('label', '')).strip()
+                apps_block = entry.get('apps')
+                if isinstance(apps_block, dict):
+                    for aid in apps_block.keys():
+                        aid_s = str(aid).strip()
+                        if aid_s.isdigit():
+                            app_ids.add(aid_s)
+            elif isinstance(entry, str) and key.isdigit():
+                val = entry.strip()
+                if val.startswith('/'):
+                    lib_path = val
+
+            if not lib_path:
+                continue
+
+            if lib_path not in result['paths']:
+                result['paths'].append(lib_path)
+
+            canon_root = os.path.realpath(lib_path) if os.path.exists(lib_path) else os.path.normpath(lib_path)
+            if label:
+                result['labels'][canon_root] = label
+
+            if app_ids:
+                existing_apps = result['apps_by_library'].setdefault(canon_root, set())
+                existing_apps.update(app_ids)
+                for aid in app_ids:
+                    result['library_by_app'].setdefault(aid, set()).add(canon_root)
     except Exception as e:
         print(f"Error reading libraryfolders.vdf at {vdf_path}: {e}")
-    return paths
+    return result
+
+
+def parse_library_folders_vdf(vdf_path: str) -> List[str]:
+    """
+    Parse libraryfolders.vdf to extract library directory paths.
+    """
+    return parse_library_folders_vdf_full(vdf_path)['paths']
+
 
 def get_storage_type(path: str) -> str:
     """
@@ -83,6 +202,27 @@ def get_storage_type(path: str) -> str:
     elif norm.startswith('/home/deck') or norm.startswith('/home/'):
         return 'Internal Storage'
     return 'External / Custom'
+
+
+def get_drive_label(lib_root: str, storage_type: str, vdf_label: str = '') -> str:
+    """
+    Build a human-friendly drive label to clearly distinguish multiple SD cards
+    or removable drives (e.g. 'SDCard1' vs 'SDCard2').
+    """
+    if vdf_label and vdf_label.strip():
+        return vdf_label.strip()
+    if storage_type == 'Internal Storage':
+        return 'Internal Storage'
+
+    norm = os.path.realpath(lib_root)
+    base = os.path.basename(norm)
+    if base.lower() in ('steamlibrary', 'steam'):
+        parent = os.path.basename(os.path.dirname(norm))
+        if parent and parent.lower() not in ('media', 'mnt', 'deck', 'run'):
+            return parent
+    if base:
+        return base
+    return storage_type
 
 def format_size(bytes_size: int) -> str:
     """
@@ -154,6 +294,60 @@ class OrphanScanner:
     def __init__(self, custom_steam_paths: Optional[List[str]] = None):
         self.custom_steam_paths = custom_steam_paths or []
 
+    def _find_vdf_files(self, steamapps_dirs: List[str]) -> List[str]:
+        """
+        Locate unique libraryfolders.vdf files from steamapps/ and config/ directories,
+        ordered newest-first by mtime.
+        """
+        seen_real: Set[str] = set()
+        found: List[Tuple[float, str]] = []
+        for sa in steamapps_dirs:
+            lib_root = os.path.dirname(os.path.realpath(sa))
+            candidates = [
+                os.path.join(lib_root, 'config', 'libraryfolders.vdf'),
+                os.path.join(sa, 'libraryfolders.vdf'),
+            ]
+            for vf in candidates:
+                if os.path.isfile(vf):
+                    real_vf = os.path.realpath(vf)
+                    if real_vf not in seen_real:
+                        seen_real.add(real_vf)
+                        try:
+                            mtime = os.path.getmtime(real_vf)
+                        except Exception:
+                            mtime = 0.0
+                        found.append((mtime, real_vf))
+        found.sort(key=lambda x: x[0], reverse=True)
+        return [p for _, p in found]
+
+    def _collect_vdf_metadata(self, libraries: List[Dict[str, str]]) -> Dict[str, Any]:
+        """
+        Collect authoritative VDF metadata (drive labels and app-to-library ownership)
+        across all discovered libraryfolders.vdf files.
+        """
+        steamapps_dirs = [lib['steamapps_dir'] for lib in libraries]
+        vdf_files = self._find_vdf_files(steamapps_dirs)
+
+        labels: Dict[str, str] = {}
+        apps_by_library: Dict[str, Set[str]] = {}
+        library_by_app: Dict[str, Set[str]] = {}
+
+        for vf in vdf_files:
+            parsed = parse_library_folders_vdf_full(vf)
+            for root, lbl in parsed['labels'].items():
+                if root not in labels and lbl:
+                    labels[root] = lbl
+            # Use the newest VDF that contains app mappings as authoritative
+            if not library_by_app and parsed['library_by_app']:
+                apps_by_library = parsed['apps_by_library']
+                library_by_app = parsed['library_by_app']
+
+        return {
+            'labels': labels,
+            'apps_by_library': apps_by_library,
+            'library_by_app': library_by_app,
+        }
+
     def discover_libraries(self) -> List[Dict[str, str]]:
         """
         Discover all Steam libraries on the system.
@@ -161,55 +355,82 @@ class OrphanScanner:
           - library_root: e.g. /home/deck/.local/share/Steam
           - steamapps_dir: /path/to/steamapps
           - common_dir: /path/to/steamapps/common
-          - storage_type: Internal Storage | SD Card / Removable
+          - storage_type: Internal Storage | SD Card / Removable | External / Custom
+          - drive_label: Human-friendly drive/mount label (e.g. 'SDCard1', 'Internal Storage')
         """
         candidate_steamapps: List[str] = []
 
-        # 1. Standard SteamOS internal paths
-        standard_internal = [
-            '/home/deck/.local/share/Steam/steamapps',
-            '/home/deck/.steam/steam/steamapps',
-            '/home/deck/.steam/root/steamapps',
-            os.path.expanduser('~/.local/share/Steam/steamapps'),
-            os.path.expanduser('~/.steam/steam/steamapps'),
-        ]
-        for p in standard_internal:
-            if os.path.isdir(p):
-                candidate_steamapps.append(p)
+        if self.custom_steam_paths:
+            # Isolated/custom scan mode (used by tests or explicit custom paths):
+            # only seed from custom_steam_paths (+ any libraries in their libraryfolders.vdf).
+            for p in self.custom_steam_paths:
+                if os.path.isdir(p):
+                    if p.rstrip(os.sep).endswith('steamapps'):
+                        candidate_steamapps.append(p)
+                    else:
+                        sp = os.path.join(p, 'steamapps')
+                        if os.path.isdir(sp):
+                            candidate_steamapps.append(sp)
+        else:
+            # 1. Standard SteamOS / Linux internal paths
+            # Decky Loader runs as root, so also check DECKY_USER_HOME and /home/*
+            home_dirs: List[str] = []
+            decky_user_home = os.environ.get('DECKY_USER_HOME', '').strip()
+            if decky_user_home:
+                home_dirs.append(decky_user_home)
+            home_dirs.append('/home/deck')
+            home_dirs.append(os.path.expanduser('~'))
+            for h in glob.glob('/home/*'):
+                if os.path.isdir(h) and h not in home_dirs:
+                    home_dirs.append(h)
 
-        # 2. SD Cards and removable storage mounts
-        sd_patterns = [
-            '/run/media/deck/*/steamapps',
-            '/run/media/*/steamapps',
-            '/run/media/deck/*/*/steamapps',
-        ]
-        for pattern in sd_patterns:
-            for matched in glob.glob(pattern):
-                if os.path.isdir(matched):
-                    candidate_steamapps.append(matched)
+            seen_homes: Set[str] = set()
+            for home in home_dirs:
+                if not home or home in seen_homes or not os.path.isdir(home):
+                    continue
+                seen_homes.add(home)
+                for rel in (
+                    '.local/share/Steam/steamapps',
+                    '.steam/steam/steamapps',
+                    '.steam/root/steamapps',
+                    '.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps',
+                ):
+                    p = os.path.join(home, rel)
+                    if os.path.isdir(p):
+                        candidate_steamapps.append(p)
 
-        # 3. Custom paths if provided
-        for p in self.custom_steam_paths:
-            if os.path.isdir(p):
-                if p.endswith('steamapps'):
-                    candidate_steamapps.append(p)
-                else:
-                    sp = os.path.join(p, 'steamapps')
-                    if os.path.isdir(sp):
-                        candidate_steamapps.append(sp)
+            # 2. SD Cards, external drives, and removable storage mounts
+            # Enumerate mount roots cleanly without deep wildcards (avoids slow traversal on large/network mounts)
+            mount_roots: List[str] = []
+            for mount_glob in (
+                '/run/media/*',
+                '/run/media/*/*',
+                '/media/*',
+                '/media/*/*',
+                '/mnt/*',
+            ):
+                for m in glob.glob(mount_glob):
+                    if os.path.isdir(m):
+                        mount_roots.append(m)
 
-        # 4. Check libraryfolders.vdf in all found candidates
-        vdf_checked: Set[str] = set()
-        for sa in list(candidate_steamapps):
-            vdf_file = os.path.join(sa, 'libraryfolders.vdf')
-            real_vdf = os.path.realpath(vdf_file) if os.path.exists(vdf_file) else None
-            if real_vdf and real_vdf not in vdf_checked:
-                vdf_checked.add(real_vdf)
-                discovered_roots = parse_library_folders_vdf(real_vdf)
-                for root in discovered_roots:
-                    discovered_sa = os.path.join(root, 'steamapps')
-                    if os.path.isdir(discovered_sa):
-                        candidate_steamapps.append(discovered_sa)
+            for mroot in mount_roots:
+                for rel in ('steamapps', 'SteamLibrary/steamapps', 'Steam/steamapps'):
+                    candidate = os.path.join(mroot, rel)
+                    if os.path.isdir(candidate):
+                        candidate_steamapps.append(candidate)
+
+        # 4. Check libraryfolders.vdf (both config/ and steamapps/) in all found candidates
+        vdf_labels: Dict[str, str] = {}
+        vdf_files = self._find_vdf_files(candidate_steamapps)
+        for vf in vdf_files:
+            parsed = parse_library_folders_vdf_full(vf)
+            for root, lbl in parsed['labels'].items():
+                if root not in vdf_labels and lbl:
+                    vdf_labels[root] = lbl
+            for root in parsed['paths']:
+                discovered_sa = os.path.join(root, 'steamapps')
+                if os.path.isdir(discovered_sa):
+                    candidate_steamapps.append(discovered_sa)
 
         # Deduplicate candidates using canonical paths
         unique_libraries: List[Dict[str, str]] = []
@@ -224,12 +445,15 @@ class OrphanScanner:
 
                 common_dir = os.path.join(real_sa, 'common')
                 lib_root = os.path.dirname(real_sa)
+                storage_type = get_storage_type(real_sa)
+                drive_label = get_drive_label(lib_root, storage_type, vdf_labels.get(lib_root, ''))
 
                 unique_libraries.append({
                     'library_root': lib_root,
                     'steamapps_dir': real_sa,
                     'common_dir': common_dir,
-                    'storage_type': get_storage_type(real_sa),
+                    'storage_type': storage_type,
+                    'drive_label': drive_label,
                 })
             except Exception as e:
                 print(f"Error processing library path {sa}: {e}")
@@ -238,33 +462,58 @@ class OrphanScanner:
 
     def get_installed_games_by_library(self, libraries: List[Dict[str, str]]) -> Dict[str, Any]:
         """
-        Scan each library individually and map installed games per library.
+        Scan each library individually and map actively installed games per library.
+        Resolves duplicate/stale appmanifest_*.acf files across multiple drives using
+        libraryfolders.vdf app ownership, StateFlags, folder existence, and timestamps.
         Also builds a global catalog to detect if an orphan is installed on a DIFFERENT drive.
         """
+        vdf_meta = self._collect_vdf_metadata(libraries)
+        vdf_library_by_app: Dict[str, Set[str]] = vdf_meta['library_by_app']
+
         apps: List[Dict[str, Any]] = []
         library_maps: Dict[str, Dict[str, Any]] = {}
         global_apps_by_name: Dict[str, Dict[str, Any]] = {}
 
         for lib in libraries:
+            library_maps[lib['library_root']] = {
+                'installed_dirs': set(),
+                'installed_dirs_lower': {},
+                'stale_manifests_by_dir': {},
+            }
+
+        # Pass 1: Collect all manifest candidates grouped by appid
+        candidates_by_appid: Dict[str, List[Dict[str, Any]]] = {}
+
+        for lib in libraries:
             sa_dir = lib['steamapps_dir']
             lib_root = lib['library_root']
+            common_dir = lib['common_dir']
             manifest_pattern = os.path.join(sa_dir, 'appmanifest_*.acf')
             manifest_files = glob.glob(manifest_pattern)
 
-            lib_installed_dirs: Set[str] = set()
-            lib_installed_dirs_lower: Dict[str, Dict[str, Any]] = {}
-
             for mf in manifest_files:
                 data = parse_acf(mf)
-                appid = data.get('appid', '')
-                name = data.get('name', '')
-                installdir = data.get('installdir', '')
+                appid = data.get('appid', '').strip()
+                name = data.get('name', '').strip()
+                installdir = data.get('installdir', '').strip().strip('/\\')
                 size_str = data.get('sizeondisk', '0')
                 size_on_disk = int(size_str) if size_str.isdigit() else 0
-                state_flags = data.get('stateflags', '')
+                state_flags = data.get('stateflags', '').strip()
+                state_flags_int = int(state_flags) if state_flags.isdigit() else None
+                last_updated_str = data.get('lastupdated', '0')
+                last_updated = int(last_updated_str) if last_updated_str.isdigit() else 0
+                last_played_str = data.get('lastplayed', '0')
+                last_played = int(last_played_str) if last_played_str.isdigit() else 0
 
                 if not appid or not installdir:
                     continue
+
+                try:
+                    manifest_mtime = os.path.getmtime(mf)
+                except Exception:
+                    manifest_mtime = 0.0
+
+                folder_exists = os.path.isdir(os.path.join(common_dir, installdir))
 
                 game_info = {
                     'appid': appid,
@@ -273,20 +522,68 @@ class OrphanScanner:
                     'size_bytes': size_on_disk,
                     'size_formatted': format_size(size_on_disk),
                     'state_flags': state_flags,
+                    'state_flags_int': state_flags_int,
+                    'last_updated': last_updated,
+                    'last_played': last_played,
+                    'manifest_mtime': manifest_mtime,
+                    'folder_exists': folder_exists,
                     'library_root': lib_root,
                     'manifest_path': mf,
                     'storage_type': lib['storage_type'],
+                    'drive_label': lib.get('drive_label', lib['storage_type']),
                 }
 
-                apps.append(game_info)
-                lib_installed_dirs.add(installdir)
-                lib_installed_dirs_lower[installdir.lower()] = game_info
-                global_apps_by_name[installdir.lower()] = game_info
+                candidates_by_appid.setdefault(appid, []).append(game_info)
 
-            library_maps[lib_root] = {
-                'installed_dirs': lib_installed_dirs,
-                'installed_dirs_lower': lib_installed_dirs_lower,
-            }
+        # Pass 2: Resolve active vs stale/duplicate manifests per appid
+        for appid, candidates in candidates_by_appid.items():
+            # Any manifest explicitly marked Invalid (0) or Uninstalled (1) is stale
+            active_candidates: List[Dict[str, Any]] = []
+            stale_candidates: List[Dict[str, Any]] = []
+
+            for cand in candidates:
+                if cand['state_flags_int'] in (0, 1):
+                    stale_candidates.append(cand)
+                else:
+                    active_candidates.append(cand)
+
+            vdf_owners = vdf_library_by_app.get(appid, set())
+
+            winner: Optional[Dict[str, Any]] = None
+            if len(active_candidates) == 1:
+                winner = active_candidates[0]
+            elif len(active_candidates) > 1:
+                # Duplicate appid across multiple drives! Steam only keeps one active install.
+                def _candidate_rank(c: Dict[str, Any]) -> Tuple[int, int, int, int, int, float, int]:
+                    in_vdf = 1 if (vdf_owners and c['library_root'] in vdf_owners) else 0
+                    fully_installed = 1 if (c['state_flags_int'] is not None and (c['state_flags_int'] & 4)) else 0
+                    folder_ok = 1 if c['folder_exists'] else 0
+                    return (
+                        in_vdf,
+                        fully_installed,
+                        folder_ok,
+                        c['last_updated'],
+                        c['last_played'],
+                        c['manifest_mtime'],
+                        c['size_bytes'],
+                    )
+
+                ranked = sorted(active_candidates, key=_candidate_rank, reverse=True)
+                winner = ranked[0]
+                stale_candidates.extend(ranked[1:])
+
+            if winner is not None:
+                w_root = winner['library_root']
+                apps.append(winner)
+                library_maps[w_root]['installed_dirs'].add(winner['installdir'])
+                library_maps[w_root]['installed_dirs_lower'][winner['installdir'].lower()] = winner
+                global_apps_by_name[winner['installdir'].lower()] = winner
+
+            for stale in stale_candidates:
+                s_root = stale['library_root']
+                library_maps[s_root]['stale_manifests_by_dir'].setdefault(
+                    stale['installdir'].lower(), []
+                ).append(stale)
 
         return {
             'apps': apps,
@@ -316,9 +613,13 @@ class OrphanScanner:
             if not os.path.isdir(common_dir):
                 continue
 
-            lib_data = library_maps.get(lib_root, {'installed_dirs': set(), 'installed_dirs_lower': {}})
+            lib_data = library_maps.get(
+                lib_root,
+                {'installed_dirs': set(), 'installed_dirs_lower': {}, 'stale_manifests_by_dir': {}},
+            )
             lib_installed_dirs = lib_data['installed_dirs']
             lib_installed_dirs_lower = lib_data['installed_dirs_lower']
+            lib_stale_manifests = lib_data.get('stale_manifests_by_dir', {})
 
             try:
                 entries = sorted(os.listdir(common_dir))
@@ -357,9 +658,13 @@ class OrphanScanner:
                         other_drive_info = {
                             'name': other_game['name'],
                             'storage_type': other_game['storage_type'],
+                            'drive_label': other_game.get('drive_label', other_game['storage_type']),
                             'size_formatted': other_game['size_formatted'],
                             'library_root': other_game['library_root'],
                         }
+
+                    stale_for_entry = lib_stale_manifests.get(entry.lower(), [])
+                    stale_manifest_paths = [s['manifest_path'] for s in stale_for_entry]
 
                     orphaned_folders.append({
                         'name': entry,
@@ -367,6 +672,7 @@ class OrphanScanner:
                         'library_root': lib_root,
                         'common_dir': common_dir,
                         'storage_type': lib['storage_type'],
+                        'drive_label': lib.get('drive_label', lib['storage_type']),
                         'size_bytes': stats['size_bytes'],
                         'size_formatted': stats['size_formatted'],
                         'file_count': stats['file_count'],
@@ -375,6 +681,7 @@ class OrphanScanner:
                         'sample_files': stats['sample_files'],
                         'installed_on_other_drive': installed_on_other_drive,
                         'other_drive_info': other_drive_info,
+                        'stale_manifest_paths': stale_manifest_paths,
                     })
 
         # Sort orphans by size descending (largest first)
@@ -393,6 +700,8 @@ class OrphanScanner:
                     'name': a['name'],
                     'installdir': a['installdir'],
                     'storage_type': a['storage_type'],
+                    'drive_label': a.get('drive_label', a['storage_type']),
+                    'library_root': a['library_root'],
                     'size_formatted': a['size_formatted'],
                 }
                 for a in sorted(apps, key=lambda x: x['name'].lower())
@@ -402,6 +711,7 @@ class OrphanScanner:
                     'library_root': l['library_root'],
                     'common_dir': l['common_dir'],
                     'storage_type': l['storage_type'],
+                    'drive_label': l.get('drive_label', l['storage_type']),
                     'exists': os.path.isdir(l['common_dir']),
                 }
                 for l in libraries
@@ -470,12 +780,35 @@ class OrphanScanner:
             # Perform deletion
             shutil.rmtree(norm_target)
 
+            # Also clean up any stale/duplicate appmanifest_*.acf in this library for this folder
+            removed_manifests: List[str] = []
+            norm_steamapps = os.path.realpath(target_lib['steamapps_dir'])
+            stale_entries = target_lib_data.get('stale_manifests_by_dir', {}).get(folder_name.lower(), [])
+            for stale in stale_entries:
+                mf_path = stale.get('manifest_path', '')
+                if not mf_path:
+                    continue
+                try:
+                    real_mf = os.path.realpath(mf_path)
+                    mf_base = os.path.basename(real_mf)
+                    if (
+                        os.path.dirname(real_mf) == norm_steamapps
+                        and mf_base.startswith('appmanifest_')
+                        and mf_base.endswith('.acf')
+                        and os.path.isfile(real_mf)
+                    ):
+                        os.remove(real_mf)
+                        removed_manifests.append(real_mf)
+                except Exception as e:
+                    print(f"Warning: could not remove stale manifest {mf_path}: {e}")
+
             return {
                 'success': True,
                 'message': f'Successfully deleted {folder_name}',
                 'freed_bytes': freed_bytes,
                 'freed_formatted': freed_formatted,
                 'deleted_path': target_path,
+                'removed_manifests': removed_manifests,
             }
         except Exception as e:
             return {'success': False, 'error': str(e)}

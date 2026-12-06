@@ -1,4 +1,4 @@
-﻿import os
+import os
 import shutil
 import tempfile
 import sys
@@ -85,5 +85,173 @@ def test_cross_drive_detection():
     finally:
         shutil.rmtree(base_dir, ignore_errors=True)
 
+
+def test_two_sd_cards_duplicate_manifest_with_vdf():
+    """
+    Simulates a Steam Machine with 2 SD cards where a game is actively installed on
+    SD Card 2 (per config/libraryfolders.vdf), but SD Card 1 still has leftover game
+    files AND a stale appmanifest_<appid>.acf.
+    """
+    base_dir = tempfile.mkdtemp(prefix="test_two_sd_vdf_")
+    try:
+        internal = os.path.join(base_dir, "internal")
+        sd1 = os.path.join(base_dir, "SDCard1")
+        sd2 = os.path.join(base_dir, "SDCard2")
+
+        for root in (internal, sd1, sd2):
+            os.makedirs(os.path.join(root, "steamapps", "common"), exist_ok=True)
+        os.makedirs(os.path.join(internal, "config"), exist_ok=True)
+
+        # config/libraryfolders.vdf lists all 3 libraries, and assigns app 1091500 ONLY to SDCard2
+        vdf_content = f'''
+"libraryfolders"
+{{
+    "0"
+    {{
+        "path"      "{internal}"
+        "label"     ""
+        "apps"
+        {{
+        }}
+    }}
+    "1"
+    {{
+        "path"      "{sd1}"
+        "label"     "SD Card A"
+        "apps"
+        {{
+        }}
+    }}
+    "2"
+    {{
+        "path"      "{sd2}"
+        "label"     "SD Card B"
+        "apps"
+        {{
+            "1091500"       "70000000000"
+        }}
+    }}
+}}
+'''
+        with open(os.path.join(internal, "config", "libraryfolders.vdf"), "w") as f:
+            f.write(vdf_content)
+
+        # BOTH SD1 and SD2 have appmanifest_1091500.acf and common/Cyberpunk 2077
+        manifest_sd1 = '''
+"AppState"
+{
+    "appid"         "1091500"
+    "name"          "Cyberpunk 2077"
+    "installdir"    "Cyberpunk 2077"
+    "StateFlags"    "4"
+    "LastUpdated"   "1700000000"
+    "SizeOnDisk"    "65000000000"
+}
+'''
+        manifest_sd2 = '''
+"AppState"
+{
+    "appid"         "1091500"
+    "name"          "Cyberpunk 2077"
+    "installdir"    "Cyberpunk 2077"
+    "StateFlags"    "4"
+    "LastUpdated"   "1710000000"
+    "SizeOnDisk"    "70000000000"
+}
+'''
+        mf_sd1 = os.path.join(sd1, "steamapps", "appmanifest_1091500.acf")
+        mf_sd2 = os.path.join(sd2, "steamapps", "appmanifest_1091500.acf")
+        with open(mf_sd1, "w") as f:
+            f.write(manifest_sd1)
+        with open(mf_sd2, "w") as f:
+            f.write(manifest_sd2)
+
+        cp_sd1 = os.path.join(sd1, "steamapps", "common", "Cyberpunk 2077")
+        cp_sd2 = os.path.join(sd2, "steamapps", "common", "Cyberpunk 2077")
+        os.makedirs(cp_sd1, exist_ok=True)
+        os.makedirs(cp_sd2, exist_ok=True)
+        with open(os.path.join(cp_sd1, "leftover.archive"), "w") as f:
+            f.write("old files")
+        with open(os.path.join(cp_sd2, "active.archive"), "w") as f:
+            f.write("active files")
+
+        # Note: Only pass `internal` as custom path! SD1 & SD2 must be discovered via config/libraryfolders.vdf!
+        scanner = OrphanScanner(custom_steam_paths=[internal])
+        result = scanner.scan()
+
+        orphans_by_path = {o["path"]: o for o in result["orphans"]}
+        assert cp_sd1 in orphans_by_path, "Leftover Cyberpunk 2077 on SDCard1 MUST be detected as orphan!"
+        assert cp_sd2 not in orphans_by_path, "Active Cyberpunk 2077 on SDCard2 MUST NOT be flagged as orphan!"
+
+        o1 = orphans_by_path[cp_sd1]
+        assert o1["installed_on_other_drive"] is True
+        assert o1["drive_label"] == "SD Card A"
+        assert o1["other_drive_info"]["drive_label"] == "SD Card B"
+        assert mf_sd1 in o1["stale_manifest_paths"]
+
+        # Deleting the orphan on SDCard1 must remove both the leftover folder AND the stale manifest,
+        # while leaving SDCard2 untouched.
+        del_res = scanner.delete_orphan(cp_sd1)
+        assert del_res["success"] is True, f"Delete failed: {del_res}"
+        assert not os.path.exists(cp_sd1), "Orphan folder on SDCard1 should be deleted"
+        assert not os.path.exists(mf_sd1), "Stale appmanifest on SDCard1 should also be removed"
+        assert os.path.exists(cp_sd2), "Active game folder on SDCard2 must remain intact"
+        assert os.path.exists(mf_sd2), "Active manifest on SDCard2 must remain intact"
+
+        # Trying to delete the active copy on SDCard2 must be blocked!
+        del_active = scanner.delete_orphan(cp_sd2)
+        assert del_active["success"] is False, "Deleting active install on SDCard2 MUST be blocked!"
+        assert os.path.exists(cp_sd2)
+
+        print("Two SD cards duplicate manifest (with VDF) test passed 100%!")
+    finally:
+        shutil.rmtree(base_dir, ignore_errors=True)
+
+
+def test_two_sd_cards_duplicate_manifest_without_vdf_and_uninstalled_flags():
+    """
+    Tests duplicate manifest resolution when libraryfolders.vdf is absent (falls back to
+    StateFlags / LastUpdated), and also tests StateFlags=1 (uninstalled) manifest.
+    """
+    base_dir = tempfile.mkdtemp(prefix="test_two_sd_novdf_")
+    try:
+        sd1 = os.path.join(base_dir, "SDCard1")
+        sd2 = os.path.join(base_dir, "SDCard2")
+        for root in (sd1, sd2):
+            os.makedirs(os.path.join(root, "steamapps", "common"), exist_ok=True)
+
+        # Duplicate app 4000 (Garry's Mod): SD2 has newer LastUpdated
+        with open(os.path.join(sd1, "steamapps", "appmanifest_4000.acf"), "w") as f:
+            f.write('"AppState" { "appid" "4000" "name" "Garrys Mod" "installdir" "GarrysMod" "StateFlags" "4" "LastUpdated" "1600000000" "SizeOnDisk" "5000" }')
+        with open(os.path.join(sd2, "steamapps", "appmanifest_4000.acf"), "w") as f:
+            f.write('"AppState" { "appid" "4000" "name" "Garrys Mod" "installdir" "GarrysMod" "StateFlags" "4" "LastUpdated" "1750000000" "SizeOnDisk" "5000" }')
+
+        # Uninstalled app 9999 on SD1 (StateFlags = 1)
+        with open(os.path.join(sd1, "steamapps", "appmanifest_9999.acf"), "w") as f:
+            f.write('"AppState" { "appid" "9999" "name" "Removed Game" "installdir" "RemovedGame" "StateFlags" "1" "SizeOnDisk" "1000" }')
+
+        gm_sd1 = os.path.join(sd1, "steamapps", "common", "GarrysMod")
+        gm_sd2 = os.path.join(sd2, "steamapps", "common", "GarrysMod")
+        rem_sd1 = os.path.join(sd1, "steamapps", "common", "RemovedGame")
+        for d in (gm_sd1, gm_sd2, rem_sd1):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "data.bin"), "w") as f:
+                f.write("content")
+
+        scanner = OrphanScanner(custom_steam_paths=[sd1, sd2])
+        result = scanner.scan()
+        orphans_by_path = {o["path"]: o for o in result["orphans"]}
+
+        assert gm_sd1 in orphans_by_path, "Older duplicate GarrysMod on SD1 MUST be detected as orphan!"
+        assert gm_sd2 not in orphans_by_path, "Newer active GarrysMod on SD2 MUST NOT be flagged!"
+        assert rem_sd1 in orphans_by_path, "StateFlags=1 RemovedGame on SD1 MUST be detected as orphan!"
+
+        print("Two SD cards duplicate manifest (without VDF) & StateFlags test passed 100%!")
+    finally:
+        shutil.rmtree(base_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_cross_drive_detection()
+    test_two_sd_cards_duplicate_manifest_with_vdf()
+    test_two_sd_cards_duplicate_manifest_without_vdf_and_uninstalled_flags()
