@@ -32,9 +32,62 @@ import {
 import { ScanResult, DeleteResult, BatchDeleteResult, OrphanFolder } from "./types";
 
 // Backend RPC functions defined in main.py
-const scanOrphansApi = callable<[], ScanResult>("scan_orphans");
+const scanOrphansApi = callable<
+  [steam_active_apps?: Record<string, string[]>, steam_folder_labels?: Record<string, string>],
+  ScanResult
+>("scan_orphans");
 const deleteOrphanApi = callable<[path: string], DeleteResult>("delete_orphan");
 const deleteOrphansApi = callable<[paths: string[]], BatchDeleteResult>("delete_orphans");
+
+async function getSteamInstallFolderData(): Promise<{
+  steamActiveApps: Record<string, string[]>;
+  steamFolderLabels: Record<string, string>;
+}> {
+  const steamActiveApps: Record<string, string[]> = {};
+  const steamFolderLabels: Record<string, string> = {};
+
+  try {
+    const installFolderApi = (window as any)?.SteamClient?.InstallFolder;
+    if (installFolderApi && typeof installFolderApi.GetInstallFolders === "function") {
+      const folders = await installFolderApi.GetInstallFolders();
+      if (Array.isArray(folders)) {
+        for (const folder of folders) {
+          const folderPath: string = String(
+            folder?.strFolderPath || folder?.sFolderPath || folder?.path || ""
+          ).trim();
+          if (!folderPath) continue;
+
+          const label: string = String(
+            folder?.strUserLabel || folder?.strDriveName || folder?.label || ""
+          ).trim();
+          if (label) {
+            steamFolderLabels[folderPath] = label;
+          }
+
+          const apps = folder?.vecApps;
+          if (Array.isArray(apps)) {
+            for (const app of apps) {
+              const appId = app?.nAppID ?? app?.appid ?? app?.app_id;
+              if (appId !== undefined && appId !== null) {
+                const key = String(appId);
+                if (!steamActiveApps[key]) {
+                  steamActiveApps[key] = [];
+                }
+                if (!steamActiveApps[key].includes(folderPath)) {
+                  steamActiveApps[key].push(folderPath);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Could not query SteamClient.InstallFolder.GetInstallFolders:", err);
+  }
+
+  return { steamActiveApps, steamFolderLabels };
+}
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -348,7 +401,8 @@ function Content() {
   const runScan = async (suppressToast: boolean = false) => {
     try {
       setLoading(true);
-      const res = await scanOrphansApi();
+      const { steamActiveApps, steamFolderLabels } = await getSteamInstallFolderData();
+      const res = await scanOrphansApi(steamActiveApps, steamFolderLabels);
       setScanResult(res);
       setSelectedPaths(new Set());
       if (!suppressToast && res && res.total_orphan_count !== undefined) {

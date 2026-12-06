@@ -1,7 +1,7 @@
 import os
 import sys
 import asyncio
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 # Ensure py_modules is in the python path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -21,15 +21,29 @@ class Plugin:
     async def _unload(self):
         decky.logger.info("SteamOS Orphan Finder plugin unloading...")
 
-    async def scan_orphans(self) -> Dict[str, Any]:
+    async def scan_orphans(
+        self,
+        steam_active_apps: Optional[Dict[str, Any]] = None,
+        steam_folder_labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """
         Scan for orphaned folders in Steam library common directories.
         Runs in background thread pool to keep the event loop non-blocking.
+        Accepts optional live SteamClient.InstallFolder.GetInstallFolders() mappings
+        so Steam's own active install location is treated as the ground truth.
         """
         try:
-            decky.logger.info("Starting scan for orphaned folders...")
+            steam_app_count = len(steam_active_apps) if isinstance(steam_active_apps, dict) else 0
+            decky.logger.info(
+                f"Starting scan for orphaned folders (SteamClient active apps: {steam_app_count})..."
+            )
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(None, self.scanner.scan)
+            result = await loop.run_in_executor(
+                None,
+                self.scanner.scan,
+                steam_active_apps,
+                steam_folder_labels,
+            )
             decky.logger.info(
                 f"Scan complete: {result['total_orphan_count']} orphan(s) found, "
                 f"{result['total_orphaned_formatted']} total size."

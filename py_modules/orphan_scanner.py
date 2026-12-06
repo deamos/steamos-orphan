@@ -293,6 +293,58 @@ def get_directory_stats(dir_path: str) -> Dict[str, Any]:
 class OrphanScanner:
     def __init__(self, custom_steam_paths: Optional[List[str]] = None):
         self.custom_steam_paths = custom_steam_paths or []
+        self._steam_active_apps: Dict[str, Set[str]] = {}
+        self._steam_folder_labels: Dict[str, str] = {}
+
+    @staticmethod
+    def _canonicalize_lib_root(path: str) -> str:
+        """
+        Normalize a Steam library root path (stripping trailing /steamapps if present)
+        and resolve symlinks when the path exists on disk.
+        """
+        p = str(path).strip().rstrip('/\\')
+        if not p:
+            return ''
+        if os.path.basename(p).lower() == 'steamapps':
+            p = os.path.dirname(p)
+        return os.path.realpath(p) if os.path.exists(p) else os.path.normpath(p)
+
+    def _normalize_steam_active_apps(
+        self, raw: Optional[Dict[str, Any]]
+    ) -> Dict[str, Set[str]]:
+        """
+        Normalize appid -> folder path(s) reported by Steam's live
+        SteamClient.InstallFolder.GetInstallFolders() API.
+        """
+        normalized: Dict[str, Set[str]] = {}
+        if not isinstance(raw, dict):
+            return normalized
+        for appid, paths in raw.items():
+            aid = str(appid).strip()
+            if not aid:
+                continue
+            path_list = paths if isinstance(paths, list) else [paths]
+            roots: Set[str] = set()
+            for p in path_list:
+                canon = self._canonicalize_lib_root(str(p))
+                if canon:
+                    roots.add(canon)
+            if roots:
+                normalized[aid] = roots
+        return normalized
+
+    def _normalize_steam_folder_labels(
+        self, raw: Optional[Dict[str, str]]
+    ) -> Dict[str, str]:
+        normalized: Dict[str, str] = {}
+        if not isinstance(raw, dict):
+            return normalized
+        for path, label in raw.items():
+            canon = self._canonicalize_lib_root(str(path))
+            lbl = str(label).strip()
+            if canon and lbl:
+                normalized[canon] = lbl
+        return normalized
 
     def _find_vdf_files(self, steamapps_dirs: List[str]) -> List[str]:
         """
@@ -419,7 +471,18 @@ class OrphanScanner:
                     if os.path.isdir(candidate):
                         candidate_steamapps.append(candidate)
 
-        # 4. Check libraryfolders.vdf (both config/ and steamapps/) in all found candidates
+            # 3. Also seed any library roots reported live by SteamClient
+            for root in self._steam_folder_labels.keys():
+                sp = os.path.join(root, 'steamapps')
+                if os.path.isdir(sp):
+                    candidate_steamapps.append(sp)
+            for roots in self._steam_active_apps.values():
+                for root in roots:
+                    sp = os.path.join(root, 'steamapps')
+                    if os.path.isdir(sp):
+                        candidate_steamapps.append(sp)
+
+        # 5. Check libraryfolders.vdf (both config/ and steamapps/) in all found candidates
         vdf_labels: Dict[str, str] = {}
         vdf_files = self._find_vdf_files(candidate_steamapps)
         for vf in vdf_files:
@@ -446,7 +509,8 @@ class OrphanScanner:
                 common_dir = os.path.join(real_sa, 'common')
                 lib_root = os.path.dirname(real_sa)
                 storage_type = get_storage_type(real_sa)
-                drive_label = get_drive_label(lib_root, storage_type, vdf_labels.get(lib_root, ''))
+                preferred_label = self._steam_folder_labels.get(lib_root, '') or vdf_labels.get(lib_root, '')
+                drive_label = get_drive_label(lib_root, storage_type, preferred_label)
 
                 unique_libraries.append({
                     'library_root': lib_root,
@@ -527,6 +591,7 @@ class OrphanScanner:
                     'last_played': last_played,
                     'manifest_mtime': manifest_mtime,
                     'folder_exists': folder_exists,
+                    'common_dir': common_dir,
                     'library_root': lib_root,
                     'manifest_path': mf,
                     'storage_type': lib['storage_type'],
@@ -554,17 +619,45 @@ class OrphanScanner:
                 winner = active_candidates[0]
             elif len(active_candidates) > 1:
                 # Duplicate appid across multiple drives! Steam only keeps one active install.
-                def _candidate_rank(c: Dict[str, Any]) -> Tuple[int, int, int, int, int, float, int]:
-                    in_vdf = 1 if (vdf_owners and c['library_root'] in vdf_owners) else 0
+                # Measure actual on-disk folder sizes so a full installation always beats
+                # leftover residue even if the old drive has a stale manifest or older LastPlayed.
+                for c in active_candidates:
+                    c_path = os.path.join(c['common_dir'], c['installdir'])
+                    if os.path.isdir(c_path):
+                        c['actual_size_bytes'] = get_directory_stats(c_path)['size_bytes']
+                    else:
+                        c['actual_size_bytes'] = 0
+
+                max_actual_size = max((c['actual_size_bytes'] for c in active_candidates), default=0)
+                steam_owners = self._steam_active_apps.get(appid, set())
+                steam_matching = [c for c in active_candidates if c['library_root'] in steam_owners]
+                steam_is_unique = (len(steam_matching) == 1)
+                vdf_matching = [c for c in active_candidates if c['library_root'] in vdf_owners]
+                vdf_is_unique = (len(vdf_matching) == 1)
+                downloading_mask = 256 | 512 | 1024 | 524288 | 1048576 | 2097152
+
+                def _candidate_rank(c: Dict[str, Any]) -> Tuple[int, int, int, int, float, int, int, int, int]:
+                    # 0. Highest authority: live SteamClient.InstallFolder.GetInstallFolders() ownership
+                    in_steam_unique = 1 if (steam_is_unique and c['library_root'] in steam_owners) else 0
+                    is_downloading = (
+                        c['state_flags_int'] is not None
+                        and bool(c['state_flags_int'] & downloading_mask)
+                    )
+                    has_substantial_files = 1 if (
+                        is_downloading
+                        or (max_actual_size > 0 and c['actual_size_bytes'] >= max_actual_size * 0.5)
+                    ) else 0
+                    in_vdf_unique = 1 if (vdf_is_unique and c['library_root'] in vdf_owners) else 0
                     fully_installed = 1 if (c['state_flags_int'] is not None and (c['state_flags_int'] & 4)) else 0
-                    folder_ok = 1 if c['folder_exists'] else 0
                     return (
-                        in_vdf,
-                        fully_installed,
-                        folder_ok,
+                        in_steam_unique,
+                        has_substantial_files,
+                        in_vdf_unique,
                         c['last_updated'],
-                        c['last_played'],
                         c['manifest_mtime'],
+                        c['last_played'],
+                        fully_installed,
+                        c['actual_size_bytes'],
                         c['size_bytes'],
                     )
 
@@ -591,12 +684,23 @@ class OrphanScanner:
             'global_apps_by_name': global_apps_by_name,
         }
 
-    def scan(self) -> Dict[str, Any]:
+    def scan(
+        self,
+        steam_active_apps: Optional[Dict[str, Any]] = None,
+        steam_folder_labels: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         """
         Perform a full scan across all discovered Steam libraries.
         Accurately identifies orphaned folders per-library, AND detects whether
         the game is installed on a DIFFERENT drive (e.g. moved between Internal & SD).
+        When steam_active_apps is supplied from SteamClient.InstallFolder.GetInstallFolders(),
+        it is used as the authoritative source of truth for which drive holds the active install.
         """
+        if steam_active_apps is not None:
+            self._steam_active_apps = self._normalize_steam_active_apps(steam_active_apps)
+        if steam_folder_labels is not None:
+            self._steam_folder_labels = self._normalize_steam_folder_labels(steam_folder_labels)
+
         libraries = self.discover_libraries()
         installed_data = self.get_installed_games_by_library(libraries)
 
