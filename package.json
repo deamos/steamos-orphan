@@ -1,6 +1,6 @@
 {
   "name": "steamos-orphan",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "SteamOS Decky plugin to detect and manage orphaned folders in Steam library common directories.",
   "type": "module",
   "scripts": {
@@ -8,6 +8,10 @@
     "watch": "rollup -c -w",
     "package": "pnpm run build && python3 build_zip.py",
     "test": "python3 tests/test_scanner.py && python3 tests/test_cross_drive.py"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/deamos/steamos-orphan.git"
   },
   "keywords": [
     "decky",
