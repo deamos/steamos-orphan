@@ -9,7 +9,7 @@
     "package": "pnpm run build && python3 build_zip.py",
     "test": "python3 tests/test_scanner.py && python3 tests/test_cross_drive.py"
   },
-    "repository": {
+  "repository": {
     "type": "git",
     "url": "git+https://github.com/deamos/steamos-orphan.git"
   },
